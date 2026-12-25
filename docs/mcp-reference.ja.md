@@ -12,12 +12,12 @@ Main は `/mcp` を常に有効にします。Slate は Host が `SLATE_ALLOWED_
 
 ## リソース
 
-| URI | 内容 |
-| --- | --- |
-| `slate://vault` | 公開する Vault のツリー |
-| `slate://vault/{path}` | テキスト本文、またはファイルのメタデータ |
-| `slate://display-text/{path}` | Markdown・HTML の表示用テキスト |
-| `slate://dependencies/{path}` | HTML から参照する Vault 内の依存一覧 |
+| URI                           | 内容                                     |
+| ----------------------------- | ---------------------------------------- |
+| `slate://vault`               | 公開する Vault のツリー                  |
+| `slate://vault/{path}`        | テキスト本文、またはファイルのメタデータ |
+| `slate://display-text/{path}` | Markdown・HTML の表示用テキスト          |
+| `slate://dependencies/{path}` | HTML から参照する Vault 内の依存一覧     |
 
 `{path}` には Vault 相対パス全体を URI エンコードして渡します。
 ファイルのリソースにはバイナリー本体を含めません。
@@ -27,21 +27,21 @@ Main は `/mcp` を常に有効にします。Slate は Host が `SLATE_ALLOWED_
 
 ## 読み取りツール
 
-| ツール | 用途・主な入力 |
-| --- | --- |
-| `list_files` | Vault の一覧。引数なし |
-| `read_file` | `path` の本文・版・メタデータ。バイナリー取得は `includeBinary: true` |
-| `read_display_text` | `path` の Markdown・HTML の表示用テキスト |
-| `get_html_dependencies` | `path` の HTML 依存一覧 |
-| `search` | 検索語は `query`、場所は `path`。ファイルは一文書、フォルダーは配下全体。末尾の `/` は無視します。`mode` は `text`／`regex` |
-| `get_frontmatter` | `path` の Markdown 属性。読み取りで元ファイルを変更しません。 |
-| `get_links` | `path` の外向きリンク、バックリンク、壊れたリンクと解析状態 |
-| `find_link_repairs` | 外部移動後の修復候補。引数なし。この時点では変更しません。 |
-| `list_revisions` | `path` に保持した履歴 |
-| `read_revision` | `path` と `revision` の内容。バイナリーは `includeBinary: true` |
-| `list_trash` | 回収可能なごみ箱一覧 |
-| `list_conflicts` | サーバー上の操作競合一覧 |
-| `list_orphan_assets` | 未参照添付の候補と解析が完了したかどうか |
+| ツール                  | 用途・主な入力                                                                                                              |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `list_files`            | Vault の一覧。引数なし                                                                                                      |
+| `read_file`             | `path` の本文・版・メタデータ。バイナリー取得は `includeBinary: true`                                                       |
+| `read_display_text`     | `path` の Markdown・HTML の表示用テキスト                                                                                   |
+| `get_html_dependencies` | `path` の HTML 依存一覧                                                                                                     |
+| `search`                | 検索語は `query`、場所は `path`。ファイルは一文書、フォルダーは配下全体。末尾の `/` は無視します。`mode` は `text`／`regex` |
+| `get_frontmatter`       | `path` の Markdown 属性。読み取りで元ファイルを変更しません。                                                               |
+| `get_links`             | `path` の外向きリンク、バックリンク、壊れたリンクと解析状態                                                                 |
+| `find_link_repairs`     | 外部移動後の修復候補。引数なし。この時点では変更しません。                                                                  |
+| `list_revisions`        | `path` に保持した履歴                                                                                                       |
+| `read_revision`         | `path` と `revision` の内容。バイナリーは `includeBinary: true`                                                             |
+| `list_trash`            | 回収可能なごみ箱一覧                                                                                                        |
+| `list_conflicts`        | サーバー上の操作競合一覧                                                                                                    |
+| `list_orphan_assets`    | 未参照添付の候補と解析が完了したかどうか                                                                                    |
 
 現在の本文・履歴の本文・表示用テキストを取得できるのは、元ファイルが 50 MiB 以下の場合です。
 上限を超える場合はメタデータを返します。
@@ -56,11 +56,11 @@ Main は `/mcp` を常に有効にします。Slate は Host が `SLATE_ALLOWED_
 応答を失った要求は、同じ ID と同じ引数で再送します。
 内容を変えた要求に、以前の ID を使いません。
 
-| ツール | 主な入力と結果 |
-| --- | --- |
-| `create_file` | `path`・`client`・`operationId` と、任意の `content`。既存パスを上書きしません。 |
-| `create_directory` | `path`、`client`、`operationId`。既存の別項目を置き換えません。 |
-| `save_text` | `path`・`content`・`client`・`operationId` と、読み取った `baseRevision`。版が一致する場合だけ保存します。 |
+| ツール             | 主な入力と結果                                                                                             |
+| ------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `create_file`      | `path`・`client`・`operationId` と、任意の `content`。既存パスを上書きしません。                           |
+| `create_directory` | `path`、`client`、`operationId`。既存の別項目を置き換えません。                                            |
+| `save_text`        | `path`・`content`・`client`・`operationId` と、読み取った `baseRevision`。版が一致する場合だけ保存します。 |
 
 編集前に `read_file` で最新の本文と版を取得します。
 関係のない本文・属性を保持し、競合したら現在版を読み直して変更を調整します。
@@ -69,16 +69,16 @@ Main は `/mcp` を常に有効にします。Slate は Host が `SLATE_ALLOWED_
 
 ## プレビューして確定する変更
 
-| 変更 | プレビュー | 確定 |
-| --- | --- | --- |
-| 複数文書の保存 | `preview_save_batch` | `confirm_save_batch` |
-| 単一・複数の複製 | `preview_duplicate` | `confirm_duplicate` |
-| 名前変更・単一・一括移動 | `preview_move` | `confirm_move` |
-| 外部移動後のリンク修復 | `preview_link_repair` | `confirm_link_repair` |
-| ごみ箱へ移動 | `preview_trash` | `confirm_trash` |
-| ごみ箱から復元 | `preview_restore_trash` | `confirm_restore_trash` |
-| 履歴から復元 | `preview_restore_revision` | `confirm_restore_revision` |
-| 操作競合を一覧から除く | `preview_discard_conflicts` | `confirm_discard_conflicts` |
+| 変更                     | プレビュー                  | 確定                        |
+| ------------------------ | --------------------------- | --------------------------- |
+| 複数文書の保存           | `preview_save_batch`        | `confirm_save_batch`        |
+| 単一・複数の複製         | `preview_duplicate`         | `confirm_duplicate`         |
+| 名前変更・単一・一括移動 | `preview_move`              | `confirm_move`              |
+| 外部移動後のリンク修復   | `preview_link_repair`       | `confirm_link_repair`       |
+| ごみ箱へ移動             | `preview_trash`             | `confirm_trash`             |
+| ごみ箱から復元           | `preview_restore_trash`     | `confirm_restore_trash`     |
+| 履歴から復元             | `preview_restore_revision`  | `confirm_restore_revision`  |
+| 操作競合を一覧から除く   | `preview_discard_conflicts` | `confirm_discard_conflicts` |
 
 利用者に対象と差分を示して承認を得てから確定します。確定には、同じ `client` と返された `confirmationId` に加え、変更用の `operationId` を渡します。確認 ID は 1 回だけ使え、最長 5 分で失効します。失効した場合と、対象・参照元の版が変わった場合、サーバーが再起動した場合はプレビューし直します。
 

@@ -12,11 +12,11 @@ MCP covers the vault on the server. It includes hidden files such as `.obsidian`
 
 ## Resources
 
-| URI | Content |
-| --- | --- |
-| `slate://vault` | The tree of the exposed vault |
-| `slate://vault/{path}` | Text content, or file metadata |
-| `slate://display-text/{path}` | Display text of Markdown or HTML |
+| URI                           | Content                                                |
+| ----------------------------- | ------------------------------------------------------ |
+| `slate://vault`               | The tree of the exposed vault                          |
+| `slate://vault/{path}`        | Text content, or file metadata                         |
+| `slate://display-text/{path}` | Display text of Markdown or HTML                       |
 | `slate://dependencies/{path}` | Dependencies in the vault that an HTML file references |
 
 For `{path}`, URI-encode the entire path relative to the vault.
@@ -27,21 +27,21 @@ It does not include the original bytes of attachments.
 
 ## Read tools
 
-| Tool | Purpose and main input |
-| --- | --- |
-| `list_files` | Lists the vault. No arguments |
-| `read_file` | Content, revision, and metadata of `path`. Use `includeBinary: true` to retrieve binary content |
-| `read_display_text` | Display text of the Markdown or HTML file at `path` |
-| `get_html_dependencies` | HTML dependencies of `path` |
-| `search` | `query` is the search text and `path` is the location. A file limits the search to one document, and a folder includes everything under it. A trailing `/` is ignored. `mode` is `text` or `regex` |
-| `get_frontmatter` | Markdown properties of `path`. Reading does not change the file. |
-| `get_links` | Outgoing links, backlinks, broken links, and analysis status of `path` |
-| `find_link_repairs` | Repair candidates after an external move. No arguments. This tool makes no changes. |
-| `list_revisions` | History kept for `path` |
-| `read_revision` | Content for `path` and `revision`. Use `includeBinary: true` for binary content |
-| `list_trash` | Recoverable items in the trash |
-| `list_conflicts` | Operation conflicts on the server |
-| `list_orphan_assets` | Candidate unreferenced attachments and whether the analysis finished |
+| Tool                    | Purpose and main input                                                                                                                                                                             |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_files`            | Lists the vault. No arguments                                                                                                                                                                      |
+| `read_file`             | Content, revision, and metadata of `path`. Use `includeBinary: true` to retrieve binary content                                                                                                    |
+| `read_display_text`     | Display text of the Markdown or HTML file at `path`                                                                                                                                                |
+| `get_html_dependencies` | HTML dependencies of `path`                                                                                                                                                                        |
+| `search`                | `query` is the search text and `path` is the location. A file limits the search to one document, and a folder includes everything under it. A trailing `/` is ignored. `mode` is `text` or `regex` |
+| `get_frontmatter`       | Markdown properties of `path`. Reading does not change the file.                                                                                                                                   |
+| `get_links`             | Outgoing links, backlinks, broken links, and analysis status of `path`                                                                                                                             |
+| `find_link_repairs`     | Repair candidates after an external move. No arguments. This tool makes no changes.                                                                                                                |
+| `list_revisions`        | History kept for `path`                                                                                                                                                                            |
+| `read_revision`         | Content for `path` and `revision`. Use `includeBinary: true` for binary content                                                                                                                    |
+| `list_trash`            | Recoverable items in the trash                                                                                                                                                                     |
+| `list_conflicts`        | Operation conflicts on the server                                                                                                                                                                  |
+| `list_orphan_assets`    | Candidate unreferenced attachments and whether the analysis finished                                                                                                                               |
 
 Slate returns current content, historical content, and display text for source files of up to 50 MiB.
 Above that limit, it returns metadata.
@@ -56,11 +56,11 @@ Use a unique `operationId` for each change and a constant `client` name within a
 If you lose the response to a request, resend it with the same ID and arguments.
 Do not reuse an earlier ID for a request with different content.
 
-| Tool | Main input and result |
-| --- | --- |
-| `create_file` | `path`, optional `content`, `client`, and `operationId`. Does not overwrite an existing path. |
-| `create_directory` | `path`, `client`, and `operationId`. Does not replace a different existing item. |
-| `save_text` | `path`, `content`, the `baseRevision` you read, `client`, and `operationId`. Saves only if the revision matches. |
+| Tool               | Main input and result                                                                                            |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `create_file`      | `path`, optional `content`, `client`, and `operationId`. Does not overwrite an existing path.                    |
+| `create_directory` | `path`, `client`, and `operationId`. Does not replace a different existing item.                                 |
+| `save_text`        | `path`, `content`, the `baseRevision` you read, `client`, and `operationId`. Saves only if the revision matches. |
 
 Before editing, retrieve the latest content and revision with `read_file`.
 Preserve unrelated text and properties. If a conflict occurs, read the current revision again and adjust your change.
@@ -69,15 +69,15 @@ After saving, read the file again and check that it has the intended content.
 
 ## Changes that require preview and confirmation
 
-| Change | Preview | Confirm |
-| --- | --- | --- |
-| Save several documents | `preview_save_batch` | `confirm_save_batch` |
-| Duplicate one or more items | `preview_duplicate` | `confirm_duplicate` |
-| Rename, or move one or more items | `preview_move` | `confirm_move` |
-| Repair links after an external move | `preview_link_repair` | `confirm_link_repair` |
-| Move to the trash | `preview_trash` | `confirm_trash` |
-| Restore from the trash | `preview_restore_trash` | `confirm_restore_trash` |
-| Restore from history | `preview_restore_revision` | `confirm_restore_revision` |
+| Change                                   | Preview                     | Confirm                     |
+| ---------------------------------------- | --------------------------- | --------------------------- |
+| Save several documents                   | `preview_save_batch`        | `confirm_save_batch`        |
+| Duplicate one or more items              | `preview_duplicate`         | `confirm_duplicate`         |
+| Rename, or move one or more items        | `preview_move`              | `confirm_move`              |
+| Repair links after an external move      | `preview_link_repair`       | `confirm_link_repair`       |
+| Move to the trash                        | `preview_trash`             | `confirm_trash`             |
+| Restore from the trash                   | `preview_restore_trash`     | `confirm_restore_trash`     |
+| Restore from history                     | `preview_restore_revision`  | `confirm_restore_revision`  |
 | Remove operation conflicts from the list | `preview_discard_conflicts` | `confirm_discard_conflicts` |
 
 Show the user the targets and differences. After they approve, confirm with the same `client`, the returned `confirmationId`, and an `operationId` for the change. A confirmation ID works once and lasts for up to 5 minutes. Preview again if the revision of a target or referencing file changed, if the ID expired, or if the server restarted.

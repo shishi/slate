@@ -141,13 +141,7 @@ function topLevelPaths(paths: Iterable<string>): string[] {
 }
 
 type FileKind =
-  | "directory"
-  | "markdown"
-  | "html"
-  | "image"
-  | "pdf"
-  | "file"
-  | "symlink";
+  "directory" | "markdown" | "html" | "image" | "pdf" | "file" | "symlink";
 
 function fileKind(entry: FileTreeEntry): FileKind {
   if (entry.type === "directory") return "directory";

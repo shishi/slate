@@ -39,17 +39,17 @@ Use Nix with flakes enabled. Each `nix run` command uses the same build output a
 
 These defaults apply when you start the server processes directly. The `nix run` launchers set the local origins above and serve the packaged web files.
 
-| Variable | When to set it | Default | Description |
-| --- | --- | --- | --- |
-| `SLATE_VAULT_ROOT` | Required | None | Absolute path of the vault |
-| `SLATE_STATE_ROOT` | Required | None | Absolute path of the state folder, outside the vault |
-| `SLATE_ALLOWED_ORIGIN` | Match the public URL | `http://localhost:5173` | Origin allowed to send change requests from a browser |
-| `SLATE_WEB_ROOT` | When serving the built interface | None | Absolute path of the web build output |
-| `SLATE_RUN_ORIGIN` | When running HTML | None | Public origin of Run, different from Main |
-| `SLATE_MAIN_ORIGIN` | Run process | None | Origin of Main allowed to request and embed execution |
-| `HOST` | Optional | `127.0.0.1` | Listening address |
-| `PORT` | Optional | `8787` for Main, `8789` for Run | Listening port of each process |
-| `SLATE_VERSION` | Optional | `0.1.0` | Version shown by the Status API |
+| Variable               | When to set it                   | Default                         | Description                                           |
+| ---------------------- | -------------------------------- | ------------------------------- | ----------------------------------------------------- |
+| `SLATE_VAULT_ROOT`     | Required                         | None                            | Absolute path of the vault                            |
+| `SLATE_STATE_ROOT`     | Required                         | None                            | Absolute path of the state folder, outside the vault  |
+| `SLATE_ALLOWED_ORIGIN` | Match the public URL             | `http://localhost:5173`         | Origin allowed to send change requests from a browser |
+| `SLATE_WEB_ROOT`       | When serving the built interface | None                            | Absolute path of the web build output                 |
+| `SLATE_RUN_ORIGIN`     | When running HTML                | None                            | Public origin of Run, different from Main             |
+| `SLATE_MAIN_ORIGIN`    | Run process                      | None                            | Origin of Main allowed to request and embed execution |
+| `HOST`                 | Optional                         | `127.0.0.1`                     | Listening address                                     |
+| `PORT`                 | Optional                         | `8787` for Main, `8789` for Run | Listening port of each process                        |
+| `SLATE_VERSION`        | Optional                         | `0.1.0`                         | Version shown by the Status API                       |
 
 Origins must match the actual public URL exactly, without a trailing `/`. You set the vault and state folder at startup. The browser settings cannot change them.
 
@@ -274,12 +274,12 @@ Use plain HTTP only to check online viewing and basic editing. For the condition
 
 `scripts/migrate-note-timestamps.ts` converts the old `created` and `updated` values in Markdown to managed timestamps. Normal editing does not run this bulk migration automatically.
 
-| Input | Conversion |
-| --- | --- |
-| Date-time with `Z` or an offset | The same instant in JST (`+09:00`) |
-| Date-time without a time zone | Interpreted as JST |
-| Date only | 00:00 JST on that day |
-| Both old and managed keys | The earliest creation date and the latest update date |
+| Input                           | Conversion                                            |
+| ------------------------------- | ----------------------------------------------------- |
+| Date-time with `Z` or an offset | The same instant in JST (`+09:00`)                    |
+| Date-time without a time zone   | Interpreted as JST                                    |
+| Date only                       | 00:00 JST on that day                                 |
+| Both old and managed keys       | The earliest creation date and the latest update date |
 
 The migration removes the old keys. It preserves the text, other properties, character encoding, BOM, and line endings.
 

@@ -29,10 +29,7 @@ export type OperationKind =
   | "discard_conflict";
 
 export type OperationState =
-  | "pending"
-  | "completed"
-  | "rolled_back"
-  | "conflict";
+  "pending" | "completed" | "rolled_back" | "conflict";
 
 export type McpAuditRecord = {
   id: number;

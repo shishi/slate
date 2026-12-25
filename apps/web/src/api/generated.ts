@@ -1015,8 +1015,7 @@ export interface SettingsError {
  * @nullable
  */
 export type PropertyTypeRequestKind =
-  | (typeof PropertyTypeRequestKind)[keyof typeof PropertyTypeRequestKind]
-  | null;
+  (typeof PropertyTypeRequestKind)[keyof typeof PropertyTypeRequestKind] | null;
 
 export const PropertyTypeRequestKind = {
   text: "text",
@@ -1158,16 +1157,12 @@ export const GetApiV1SearchMode = {
 } as const;
 
 export type GetApiV1FilesParams = {
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   path: string;
 };
 
 export type GetApiV1ContentParams = {
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   path: string;
 };
 
@@ -1189,42 +1184,28 @@ export type PostApiV1LinkMetadata502 = {
 };
 
 export type GetApiV1TrashFilesParams = {
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   path: string;
 };
 
 export type GetApiV1TrashContentParams = {
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   path: string;
 };
 
 export type GetApiV1ReferencesParams = {
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   path: string;
 };
 
 export type PostApiV1OperationsUploadParams = {
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   operationId: string;
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   actor: string;
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   client: string;
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   path: string;
   deduplicate?: PostApiV1OperationsUploadDeduplicate;
   exactPath?: PostApiV1OperationsUploadExactPath;
@@ -1247,21 +1228,13 @@ export const PostApiV1OperationsUploadExactPath = {
 } as const;
 
 export type PostApiV1OperationsUploadBatchFileParams = {
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   operationId: string;
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   actor: string;
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   client: string;
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   path: string;
   exactPath?: PostApiV1OperationsUploadBatchFileExactPath;
 };
@@ -1275,17 +1248,11 @@ export const PostApiV1OperationsUploadBatchFileExactPath = {
 } as const;
 
 export type PostApiV1OperationsUploadBatchParams = {
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   operationId: string;
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   actor: string;
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   client: string;
   parentPath?: string;
   exactPath?: PostApiV1OperationsUploadBatchExactPath;
@@ -1301,13 +1268,11 @@ export const PostApiV1OperationsUploadBatchExactPath = {
 
 export type PostApiV1OperationsUploadBatchBody = {
   /** @minItems 1 */
-  files: Blob[];
+  files: (Blob | File)[];
 };
 
 export type GetApiV1RevisionsParams = {
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   path: string;
 };
 
@@ -1328,13 +1293,9 @@ export type GetApiV1Revisions503 = {
 };
 
 export type GetApiV1RevisionsReadParams = {
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   path: string;
-  /**
-   * @pattern ^[0-9a-f]{64}$
-   */
+  /** @pattern ^[0-9a-f]{64}$ */
   revision: string;
 };
 
@@ -1355,13 +1316,9 @@ export type GetApiV1RevisionsRead503 = {
 };
 
 export type GetApiV1RevisionsContentParams = {
-  /**
-   * @minLength 1
-   */
+  /** @minLength 1 */
   path: string;
-  /**
-   * @pattern ^[0-9a-f]{64}$
-   */
+  /** @pattern ^[0-9a-f]{64}$ */
   revision: string;
 };
 
@@ -1382,9 +1339,7 @@ export type GetApiV1RevisionsContent503 = {
 };
 
 export type GetApiV1ActivityParams = {
-  /**
-   * @exclusiveMinimum 0
-   */
+  /** @exclusiveMinimum 0 */
   beforeId?: number;
 };
 
@@ -1403,6 +1358,54 @@ export type PostApiV1DiagnosticsScanBody = {
    */
   entries: ScanDiagnosticEntry[];
 };
+
+const getHeaders = (
+  ...sources: (
+    | RequestInit["headers"]
+    | Record<
+        string,
+        string | number | boolean | bigint | readonly string[] | undefined
+      >
+  )[]
+) => {
+  const seen = new Set<string>();
+  const layers: [string, string | readonly string[]][][] = [];
+  for (const source of sources.reverse()) {
+    if (!source) continue;
+    const entries =
+      source instanceof Headers
+        ? source.entries()
+        : Symbol.iterator in source
+          ? Array.from(
+              source as Iterable<Iterable<string>>,
+              (entry) => Array.from(entry) as [string, string],
+            )
+          : Object.entries<
+              string | number | boolean | bigint | readonly string[] | undefined
+            >(source);
+    const layer: [string, string | readonly string[]][] = [];
+    for (const [name, value] of entries) {
+      if (value !== undefined && !seen.has(name.toLowerCase()))
+        layer.push([name, typeof value === "object" ? value : String(value)]);
+    }
+    for (const [name] of layer) seen.add(name.toLowerCase());
+    layers.push(layer);
+  }
+  return Object.fromEntries(layers.reverse().flat()) as Extract<
+    RequestInit["headers"],
+    Record<string, unknown>
+  >;
+};
+
+const jsonRequestOptions = <Method extends string>(
+  method: Method,
+  body: unknown,
+  headers: globalThis.Parameters<typeof getHeaders>[number],
+) => ({
+  method,
+  headers: getHeaders({ "Content-Type": "application/json" }, headers),
+  body: JSON.stringify(body),
+});
 
 export type getApiV1StatusResponse200 = {
   data: StatusResponse;
@@ -1464,8 +1467,7 @@ export type getApiV1SearchResponseError = (
 };
 
 export type getApiV1SearchResponse =
-  | getApiV1SearchResponseSuccess
-  | getApiV1SearchResponseError;
+  getApiV1SearchResponseSuccess | getApiV1SearchResponseError;
 
 export const getGetApiV1SearchUrl = (params: GetApiV1SearchParams) => {
   const normalizedParams = new URLSearchParams();
@@ -1535,8 +1537,7 @@ export type getApiV1TreeResponseError = (
 };
 
 export type getApiV1TreeResponse =
-  | getApiV1TreeResponseSuccess
-  | getApiV1TreeResponseError;
+  getApiV1TreeResponseSuccess | getApiV1TreeResponseError;
 
 export const getGetApiV1TreeUrl = () => {
   return `/api/v1/tree`;
@@ -1593,8 +1594,7 @@ export type getApiV1FilesResponseError = (
 };
 
 export type getApiV1FilesResponse =
-  | getApiV1FilesResponseSuccess
-  | getApiV1FilesResponseError;
+  getApiV1FilesResponseSuccess | getApiV1FilesResponseError;
 
 export const getGetApiV1FilesUrl = (params: GetApiV1FilesParams) => {
   const normalizedParams = new URLSearchParams();
@@ -1678,8 +1678,7 @@ export type getApiV1ContentResponseError = (
 };
 
 export type getApiV1ContentResponse =
-  | getApiV1ContentResponseSuccess
-  | getApiV1ContentResponseError;
+  getApiV1ContentResponseSuccess | getApiV1ContentResponseError;
 
 export const getGetApiV1ContentUrl = (params: GetApiV1ContentParams) => {
   const normalizedParams = new URLSearchParams();
@@ -1750,8 +1749,7 @@ export type postApiV1LinkMetadataResponseError = (
 };
 
 export type postApiV1LinkMetadataResponse =
-  | postApiV1LinkMetadataResponseSuccess
-  | postApiV1LinkMetadataResponseError;
+  postApiV1LinkMetadataResponseSuccess | postApiV1LinkMetadataResponseError;
 
 export const getPostApiV1LinkMetadataUrl = () => {
   return `/api/v1/link-metadata`;
@@ -1762,22 +1760,9 @@ export const postApiV1LinkMetadata = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1LinkMetadataResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPostApiV1LinkMetadataUrl(), {
     ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(postApiV1LinkMetadataBody),
+    ...jsonRequestOptions("POST", postApiV1LinkMetadataBody, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -1824,8 +1809,7 @@ export type getApiV1TrashTreeResponseError = (
 };
 
 export type getApiV1TrashTreeResponse =
-  | getApiV1TrashTreeResponseSuccess
-  | getApiV1TrashTreeResponseError;
+  getApiV1TrashTreeResponseSuccess | getApiV1TrashTreeResponseError;
 
 export const getGetApiV1TrashTreeUrl = () => {
   return `/api/v1/trash/tree`;
@@ -1883,8 +1867,7 @@ export type getApiV1TrashFilesResponseError = (
 };
 
 export type getApiV1TrashFilesResponse =
-  | getApiV1TrashFilesResponseSuccess
-  | getApiV1TrashFilesResponseError;
+  getApiV1TrashFilesResponseSuccess | getApiV1TrashFilesResponseError;
 
 export const getGetApiV1TrashFilesUrl = (params: GetApiV1TrashFilesParams) => {
   const normalizedParams = new URLSearchParams();
@@ -1968,8 +1951,7 @@ export type getApiV1TrashContentResponseError = (
 };
 
 export type getApiV1TrashContentResponse =
-  | getApiV1TrashContentResponseSuccess
-  | getApiV1TrashContentResponseError;
+  getApiV1TrashContentResponseSuccess | getApiV1TrashContentResponseError;
 
 export const getGetApiV1TrashContentUrl = (
   params: GetApiV1TrashContentParams,
@@ -2062,8 +2044,7 @@ export type postApiV1ScanResponseError = postApiV1ScanResponse409 & {
 };
 
 export type postApiV1ScanResponse =
-  | postApiV1ScanResponseSuccess
-  | postApiV1ScanResponseError;
+  postApiV1ScanResponseSuccess | postApiV1ScanResponseError;
 
 export const getPostApiV1ScanUrl = () => {
   return `/api/v1/scan`;
@@ -2107,8 +2088,7 @@ export type getApiV1ReferencesResponseError = getApiV1ReferencesResponse400 & {
 };
 
 export type getApiV1ReferencesResponse =
-  | getApiV1ReferencesResponseSuccess
-  | getApiV1ReferencesResponseError;
+  getApiV1ReferencesResponseSuccess | getApiV1ReferencesResponseError;
 
 export const getGetApiV1ReferencesUrl = (params: GetApiV1ReferencesParams) => {
   const normalizedParams = new URLSearchParams();
@@ -2235,8 +2215,7 @@ export type postApiV1OperationsSaveResponseError = (
 };
 
 export type postApiV1OperationsSaveResponse =
-  | postApiV1OperationsSaveResponseSuccess
-  | postApiV1OperationsSaveResponseError;
+  postApiV1OperationsSaveResponseSuccess | postApiV1OperationsSaveResponseError;
 
 export const getPostApiV1OperationsSaveUrl = () => {
   return `/api/v1/operations/save`;
@@ -2247,22 +2226,9 @@ export const postApiV1OperationsSave = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsSaveResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPostApiV1OperationsSaveUrl(), {
     ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(saveTextRequest),
+    ...jsonRequestOptions("POST", saveTextRequest, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -2340,22 +2306,9 @@ export const postApiV1OperationsSaveBatch = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsSaveBatchResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPostApiV1OperationsSaveBatchUrl(), {
     ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(batchSaveTextRequest),
+    ...jsonRequestOptions("POST", batchSaveTextRequest, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -2515,24 +2468,11 @@ export const postApiV1OperationsLinkRepairPreview = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsLinkRepairPreviewResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(
     getPostApiV1OperationsLinkRepairPreviewUrl(),
     {
       ...options,
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...getHeaders(options?.headers),
-      },
-      body: JSON.stringify(linkRepairPreviewRequest),
+      ...jsonRequestOptions("POST", linkRepairPreviewRequest, options?.headers),
     },
   );
 
@@ -2611,22 +2551,9 @@ export const postApiV1OperationsLinkRepair = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsLinkRepairResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPostApiV1OperationsLinkRepairUrl(), {
     ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(linkRepairRequest),
+    ...jsonRequestOptions("POST", linkRepairRequest, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -2704,24 +2631,15 @@ export const postApiV1OperationsTimestampRepairPreview = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsTimestampRepairPreviewResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(
     getPostApiV1OperationsTimestampRepairPreviewUrl(),
     {
       ...options,
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...getHeaders(options?.headers),
-      },
-      body: JSON.stringify(timestampRepairPreviewRequest),
+      ...jsonRequestOptions(
+        "POST",
+        timestampRepairPreviewRequest,
+        options?.headers,
+      ),
     },
   );
 
@@ -2800,24 +2718,11 @@ export const postApiV1OperationsTimestampRepair = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsTimestampRepairResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(
     getPostApiV1OperationsTimestampRepairUrl(),
     {
       ...options,
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...getHeaders(options?.headers),
-      },
-      body: JSON.stringify(timestampRepairRequest),
+      ...jsonRequestOptions("POST", timestampRepairRequest, options?.headers),
     },
   );
 
@@ -2896,24 +2801,11 @@ export const postApiV1OperationsRestoreRevision = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsRestoreRevisionResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(
     getPostApiV1OperationsRestoreRevisionUrl(),
     {
       ...options,
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...getHeaders(options?.headers),
-      },
-      body: JSON.stringify(restoreRevisionRequest),
+      ...jsonRequestOptions("POST", restoreRevisionRequest, options?.headers),
     },
   );
 
@@ -2992,22 +2884,9 @@ export const postApiV1OperationsCreateFile = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsCreateFileResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPostApiV1OperationsCreateFileUrl(), {
     ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(createFileRequest),
+    ...jsonRequestOptions("POST", createFileRequest, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -3100,23 +2979,15 @@ export const postApiV1OperationsUpload = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsUploadResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(
     getPostApiV1OperationsUploadUrl(params),
     {
       ...options,
       method: "POST",
-      headers: {
-        "Content-Type": "application/octet-stream",
-        ...getHeaders(options?.headers),
-      },
+      headers: getHeaders(
+        { "Content-Type": "application/octet-stream" },
+        options?.headers,
+      ),
       body: postApiV1OperationsUploadBody,
     },
   );
@@ -3211,23 +3082,15 @@ export const postApiV1OperationsUploadBatchFile = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsUploadBatchFileResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(
     getPostApiV1OperationsUploadBatchFileUrl(params),
     {
       ...options,
       method: "POST",
-      headers: {
-        "Content-Type": "application/octet-stream",
-        ...getHeaders(options?.headers),
-      },
+      headers: getHeaders(
+        { "Content-Type": "application/octet-stream" },
+        options?.headers,
+      ),
       body: postApiV1OperationsUploadBatchFileBody,
     },
   );
@@ -3411,24 +3274,11 @@ export const postApiV1OperationsCreateDirectory = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsCreateDirectoryResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(
     getPostApiV1OperationsCreateDirectoryUrl(),
     {
       ...options,
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...getHeaders(options?.headers),
-      },
-      body: JSON.stringify(createDirectoryRequest),
+      ...jsonRequestOptions("POST", createDirectoryRequest, options?.headers),
     },
   );
 
@@ -3495,8 +3345,7 @@ export type postApiV1OperationsMoveResponseError = (
 };
 
 export type postApiV1OperationsMoveResponse =
-  | postApiV1OperationsMoveResponseSuccess
-  | postApiV1OperationsMoveResponseError;
+  postApiV1OperationsMoveResponseSuccess | postApiV1OperationsMoveResponseError;
 
 export const getPostApiV1OperationsMoveUrl = () => {
   return `/api/v1/operations/move`;
@@ -3507,22 +3356,9 @@ export const postApiV1OperationsMove = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsMoveResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPostApiV1OperationsMoveUrl(), {
     ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(moveEntryRequest),
+    ...jsonRequestOptions("POST", moveEntryRequest, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -3600,22 +3436,9 @@ export const postApiV1OperationsMovePreview = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsMovePreviewResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPostApiV1OperationsMovePreviewUrl(), {
     ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(movePreviewRequest),
+    ...jsonRequestOptions("POST", movePreviewRequest, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -3693,22 +3516,9 @@ export const postApiV1OperationsMoveBatch = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsMoveBatchResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPostApiV1OperationsMoveBatchUrl(), {
     ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(batchMoveRequest),
+    ...jsonRequestOptions("POST", batchMoveRequest, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -3786,24 +3596,11 @@ export const postApiV1OperationsMoveBatchPreview = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsMoveBatchPreviewResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(
     getPostApiV1OperationsMoveBatchPreviewUrl(),
     {
       ...options,
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...getHeaders(options?.headers),
-      },
-      body: JSON.stringify(batchMovePreviewRequest),
+      ...jsonRequestOptions("POST", batchMovePreviewRequest, options?.headers),
     },
   );
 
@@ -3882,22 +3679,9 @@ export const postApiV1OperationsDuplicate = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsDuplicateResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPostApiV1OperationsDuplicateUrl(), {
     ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(duplicateEntryRequest),
+    ...jsonRequestOptions("POST", duplicateEntryRequest, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -3975,24 +3759,11 @@ export const postApiV1OperationsDuplicateBatch = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsDuplicateBatchResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(
     getPostApiV1OperationsDuplicateBatchUrl(),
     {
       ...options,
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...getHeaders(options?.headers),
-      },
-      body: JSON.stringify(batchDuplicateRequest),
+      ...jsonRequestOptions("POST", batchDuplicateRequest, options?.headers),
     },
   );
 
@@ -4071,22 +3842,9 @@ export const postApiV1OperationsTrash = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsTrashResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPostApiV1OperationsTrashUrl(), {
     ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(trashEntryRequest),
+    ...jsonRequestOptions("POST", trashEntryRequest, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -4164,22 +3922,9 @@ export const postApiV1OperationsTrashBatch = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsTrashBatchResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPostApiV1OperationsTrashBatchUrl(), {
     ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(batchTrashRequest),
+    ...jsonRequestOptions("POST", batchTrashRequest, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -4257,24 +4002,11 @@ export const postApiV1OperationsRestoreTrash = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsRestoreTrashResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(
     getPostApiV1OperationsRestoreTrashUrl(),
     {
       ...options,
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...getHeaders(options?.headers),
-      },
-      body: JSON.stringify(restoreTrashRequest),
+      ...jsonRequestOptions("POST", restoreTrashRequest, options?.headers),
     },
   );
 
@@ -4353,22 +4085,9 @@ export const postApiV1OperationsPurgeTrash = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsPurgeTrashResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPostApiV1OperationsPurgeTrashUrl(), {
     ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(purgeTrashRequest),
+    ...jsonRequestOptions("POST", purgeTrashRequest, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -4427,8 +4146,7 @@ export type getApiV1TrashResponseError = (
 };
 
 export type getApiV1TrashResponse =
-  | getApiV1TrashResponseSuccess
-  | getApiV1TrashResponseError;
+  getApiV1TrashResponseSuccess | getApiV1TrashResponseError;
 
 export const getGetApiV1TrashUrl = () => {
   return `/api/v1/trash`;
@@ -4504,8 +4222,7 @@ export type postApiV1OperationsUndoResponseError = (
 };
 
 export type postApiV1OperationsUndoResponse =
-  | postApiV1OperationsUndoResponseSuccess
-  | postApiV1OperationsUndoResponseError;
+  postApiV1OperationsUndoResponseSuccess | postApiV1OperationsUndoResponseError;
 
 export const getPostApiV1OperationsUndoUrl = () => {
   return `/api/v1/operations/undo`;
@@ -4516,22 +4233,9 @@ export const postApiV1OperationsUndo = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsUndoResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPostApiV1OperationsUndoUrl(), {
     ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(undoOperationRequest),
+    ...jsonRequestOptions("POST", undoOperationRequest, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -4584,8 +4288,7 @@ export type getApiV1RevisionsResponseError = (
 };
 
 export type getApiV1RevisionsResponse =
-  | getApiV1RevisionsResponseSuccess
-  | getApiV1RevisionsResponseError;
+  getApiV1RevisionsResponseSuccess | getApiV1RevisionsResponseError;
 
 export const getGetApiV1RevisionsUrl = (params: GetApiV1RevisionsParams) => {
   const normalizedParams = new URLSearchParams();
@@ -4662,8 +4365,7 @@ export type getApiV1RevisionsReadResponseError = (
 };
 
 export type getApiV1RevisionsReadResponse =
-  | getApiV1RevisionsReadResponseSuccess
-  | getApiV1RevisionsReadResponseError;
+  getApiV1RevisionsReadResponseSuccess | getApiV1RevisionsReadResponseError;
 
 export const getGetApiV1RevisionsReadUrl = (
   params: GetApiV1RevisionsReadParams,
@@ -4805,8 +4507,7 @@ export type getApiV1PropertyTypesResponseError =
   };
 
 export type getApiV1PropertyTypesResponse =
-  | getApiV1PropertyTypesResponseSuccess
-  | getApiV1PropertyTypesResponseError;
+  getApiV1PropertyTypesResponseSuccess | getApiV1PropertyTypesResponseError;
 
 export const getGetApiV1PropertyTypesUrl = () => {
   return `/api/v1/property-types`;
@@ -4866,8 +4567,7 @@ export type putApiV1PropertyTypesResponseError = (
 };
 
 export type putApiV1PropertyTypesResponse =
-  | putApiV1PropertyTypesResponseSuccess
-  | putApiV1PropertyTypesResponseError;
+  putApiV1PropertyTypesResponseSuccess | putApiV1PropertyTypesResponseError;
 
 export const getPutApiV1PropertyTypesUrl = () => {
   return `/api/v1/property-types`;
@@ -4878,22 +4578,9 @@ export const putApiV1PropertyTypes = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<putApiV1PropertyTypesResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPutApiV1PropertyTypesUrl(), {
     ...options,
-    method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(propertyTypeRequest),
+    ...jsonRequestOptions("PUT", propertyTypeRequest, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -4934,8 +4621,7 @@ export type getApiV1SettingsResponseError = (
 };
 
 export type getApiV1SettingsResponse =
-  | getApiV1SettingsResponseSuccess
-  | getApiV1SettingsResponseError;
+  getApiV1SettingsResponseSuccess | getApiV1SettingsResponseError;
 
 export const getGetApiV1SettingsUrl = () => {
   return `/api/v1/settings`;
@@ -4998,8 +4684,7 @@ export type putApiV1SettingsResponseError = (
 };
 
 export type putApiV1SettingsResponse =
-  | putApiV1SettingsResponseSuccess
-  | putApiV1SettingsResponseError;
+  putApiV1SettingsResponseSuccess | putApiV1SettingsResponseError;
 
 export const getPutApiV1SettingsUrl = () => {
   return `/api/v1/settings`;
@@ -5010,22 +4695,9 @@ export const putApiV1Settings = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<putApiV1SettingsResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPutApiV1SettingsUrl(), {
     ...options,
-    method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(serverSettings),
+    ...jsonRequestOptions("PUT", serverSettings, options?.headers),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
@@ -5090,8 +4762,7 @@ export type getReadyzResponseError = getReadyzResponse503 & {
 };
 
 export type getReadyzResponse =
-  | getReadyzResponseSuccess
-  | getReadyzResponseError;
+  getReadyzResponseSuccess | getReadyzResponseError;
 
 export const getGetReadyzUrl = () => {
   return `/readyz`;
@@ -5142,8 +4813,7 @@ export type getApiV1ActivityResponseError = (
 };
 
 export type getApiV1ActivityResponse =
-  | getApiV1ActivityResponseSuccess
-  | getApiV1ActivityResponseError;
+  getApiV1ActivityResponseSuccess | getApiV1ActivityResponseError;
 
 export const getGetApiV1ActivityUrl = (params?: GetApiV1ActivityParams) => {
   const normalizedParams = new URLSearchParams();
@@ -5203,22 +4873,13 @@ export const postApiV1DiagnosticsScan = async (
   options?: RequestInit,
   fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1DiagnosticsScanResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
   const res = await (fetchFn ?? fetch)(getPostApiV1DiagnosticsScanUrl(), {
     ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
-    body: JSON.stringify(postApiV1DiagnosticsScanBody),
+    ...jsonRequestOptions(
+      "POST",
+      postApiV1DiagnosticsScanBody,
+      options?.headers,
+    ),
   });
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();

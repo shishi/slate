@@ -413,12 +413,7 @@ type DocumentIdentity = Pick<OpenDocument, "path" | "value" | "revision">;
 type DocumentViewMode = "source" | "safe" | "split";
 type SwitcherMode = "commands" | "quick-open";
 type RightPaneView =
-  | "toc"
-  | "orphan-assets"
-  | "properties"
-  | "links"
-  | "history"
-  | "diagnostics";
+  "toc" | "orphan-assets" | "properties" | "links" | "history" | "diagnostics";
 
 type UndoableMove =
   | {
